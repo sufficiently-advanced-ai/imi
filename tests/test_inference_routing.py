@@ -4,15 +4,17 @@ Covers registry resolution/precedence, fail-closed config validation, the
 tool-use guard, and the non-Anthropic dispatch path (LiteLLM mocked).
 """
 
+import asyncio
+
 import pytest
 
 from app.services.inference import (
     InferenceConfigError,
     InferenceRegistry,
+    InferenceRetryableError,
     to_anthropic_response,
     to_openai_messages,
 )
-
 
 # --- registry resolution ----------------------------------------------------
 
@@ -682,7 +684,9 @@ def test_agent_sdk_options_are_tool_free(monkeypatch):
     ep = ResolvedEndpoint(
         name="subscription", is_anthropic=False, is_agent_sdk=True, model="m"
     )
-    ClaudeClient()._dispatch_agent_sdk(ep, {"messages": [{"role": "user", "content": "hi"}]})
+    asyncio.run(
+        ClaudeClient()._dispatch_agent_sdk(ep, {"messages": [{"role": "user", "content": "hi"}]})
+    )
 
     assert captured["tools"] == []
     assert captured["allowed_tools"] == []
@@ -692,3 +696,113 @@ def test_agent_sdk_options_are_tool_free(monkeypatch):
     assert captured["permission_mode"] == "dontAsk"
     assert captured["max_turns"] == 1
     assert captured["env"]["ANTHROPIC_API_KEY"] == ""
+
+
+# --- agent_sdk runs on the caller's event loop (Dec 2026 memory leak) --------
+
+
+def _agent_sdk_ep():
+    from app.services.inference.registry import ResolvedEndpoint
+
+    return ResolvedEndpoint(name="subscription", is_anthropic=False, is_agent_sdk=True, model="m")
+
+
+def _fake_query(monkeypatch, results, seen):
+    """Patch claude_agent_sdk.query with a generator that records where it ran
+    and whether it was closed."""
+    import threading
+
+    import claude_agent_sdk
+
+    async def _query(prompt, options):  # noqa: ARG001
+        seen["loop"] = asyncio.get_running_loop()
+        seen["thread"] = threading.current_thread()
+        seen["calls"] = seen.get("calls", 0) + 1
+        try:
+            for message in results:
+                yield message
+        finally:
+            seen["closed"] = True
+
+    monkeypatch.setattr(claude_agent_sdk, "query", _query)
+
+
+def _result(is_error, result):
+    from claude_agent_sdk import ResultMessage
+
+    return ResultMessage(
+        subtype="error" if is_error else "success",
+        duration_ms=1,
+        duration_api_ms=1,
+        is_error=is_error,
+        num_turns=1,
+        session_id="s",
+        result=result,
+        usage={"input_tokens": 3, "output_tokens": 2},
+    )
+
+
+@pytest.mark.asyncio
+async def test_agent_sdk_runs_on_the_callers_loop(monkeypatch):
+    """A private loop per call (asyncio.run on a worker thread) strands the CLI
+    child and pins the loop in the SDK's _ACTIVE_CHILDREN set: the leak."""
+    import threading
+
+    from app.services.claude_client import ClaudeClient
+
+    seen: dict = {}
+    _fake_query(monkeypatch, [_result(False, "hello")], seen)
+    response = await ClaudeClient()._call_endpoint(
+        _agent_sdk_ep(), {"messages": [{"role": "user", "content": "hi"}]}
+    )
+    assert response.content[0].text == "hello"
+    assert seen["loop"] is asyncio.get_running_loop()
+    assert seen["thread"] is threading.current_thread()
+    assert seen["closed"] is True
+
+
+def test_agent_sdk_is_refused_on_the_thread_dispatch_path():
+    from app.services.claude_client import ClaudeClient
+
+    with pytest.raises(RuntimeError, match="_call_endpoint"):
+        ClaudeClient()._dispatch(_agent_sdk_ep(), {"messages": []})
+
+
+@pytest.mark.asyncio
+async def test_agent_sdk_error_result_closes_the_stream_and_is_retryable(monkeypatch):
+    from app.services.claude_client import ClaudeClient
+
+    seen: dict = {}
+    _fake_query(monkeypatch, [_result(True, "API Error: 529 overloaded")], seen)
+    with pytest.raises(InferenceRetryableError):
+        await ClaudeClient()._dispatch_agent_sdk(_agent_sdk_ep(), {"messages": []})
+    assert seen["closed"] is True
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+        'API Error: 401 {"type":"error","error":{"type":"authentication_error"}}',
+        "Invalid API key · Please run /login",
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_sdk_auth_failure_fails_closed_without_retry(monkeypatch, result):
+    """Expired subscription auth is not transient: one CLI spawn, no retries.
+    (Retrying turned ~450 calls/day into ~2,700 CLI spawns in Dec 2026.)"""
+    from app.services.claude_client import ClaudeClient
+    from app.services.inference import InferenceAuthError
+
+    seen: dict = {}
+    _fake_query(monkeypatch, [_result(True, result)], seen)
+    client = ClaudeClient()
+    client.registry = InferenceRegistry(
+        config={"endpoints": {"sub": {"type": "agent_sdk", "model": "m"}}, "default": "sub"}
+    )
+    with pytest.raises(InferenceAuthError):
+        await client.generate_message(
+            messages=[{"role": "user", "content": "hi"}], operation="capture_enrichment"
+        )
+    assert seen["calls"] == 1
+    assert seen["closed"] is True

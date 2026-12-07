@@ -21,6 +21,7 @@ See ``docs``/the plan and ``config/inference.yaml.example`` for configuration.
 from .base import (
     AnthropicLikeResponse,
     ContentBlock,
+    InferenceAuthError,
     InferenceConfigError,
     InferenceRetryableError,
     Usage,
@@ -48,6 +49,7 @@ __all__ = [
     "ContentBlock",
     "Usage",
     "InferenceConfigError",
+    "InferenceAuthError",
     "InferenceRetryableError",
     "Choice",
     "DecisionClient",
