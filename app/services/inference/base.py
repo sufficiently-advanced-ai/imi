@@ -25,6 +25,13 @@ class InferenceRetryableError(Exception):
     propagate and fail closed without retry or fallback."""
 
 
+class InferenceAuthError(Exception):
+    """The endpoint rejected its credentials (e.g. an expired subscription
+    OAuth session). Not retryable: retrying cannot fix it, and on an agent_sdk
+    endpoint every retry spawns another CLI process. Needs an operator to
+    re-authenticate."""
+
+
 @dataclass
 class ContentBlock:
     """Mimics an Anthropic content block. Only text is supported — non-Anthropic

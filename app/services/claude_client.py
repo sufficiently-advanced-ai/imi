@@ -10,7 +10,7 @@ from anthropic import Anthropic, APIConnectionError, APIStatusError, RateLimitEr
 from anthropic.types import MessageParam
 
 from ..config import settings
-from .inference import InferenceRetryableError
+from .inference import InferenceAuthError, InferenceRetryableError
 
 if TYPE_CHECKING:
     from .error_tracker import ErrorTracker
@@ -55,6 +55,21 @@ _AGENT_SDK_BLANKED_ENV = (
 
 # Warn once per process per control, not once per request.
 _AGENT_SDK_WARNED: set[str] = set()
+
+# Error-result text the Claude Code CLI uses when its credentials are rejected,
+# e.g. "Failed to authenticate: OAuth session expired and could not be refreshed".
+_AGENT_SDK_AUTH_MARKERS = (
+    "failed to authenticate",
+    "authentication_error",
+    "oauth session expired",
+    "invalid api key",
+    "please run /login",
+)
+
+
+def _is_agent_sdk_auth_failure(result: Any) -> bool:
+    text = str(result or "").lower()
+    return any(marker in text for marker in _AGENT_SDK_AUTH_MARKERS)
 
 
 class ClaudeRateLimiter:
@@ -301,7 +316,11 @@ class ClaudeClient:
             return client.messages.create(**{**api_kwargs, "model": ep.model})
 
         if getattr(ep, "is_agent_sdk", False):
-            return self._dispatch_agent_sdk(ep, api_kwargs)
+            # agent_sdk must run on the caller's event loop (see _call_endpoint);
+            # a private loop per call on a worker thread leaks memory.
+            raise RuntimeError(
+                "agent_sdk endpoints are dispatched with _call_endpoint, not _dispatch"
+            )
 
         # Non-Anthropic → LiteLLM (lazy import: the dependency is only needed
         # when a deployment actually routes off Anthropic).
@@ -363,16 +382,31 @@ class ClaudeClient:
         """
         return dict.fromkeys(_AGENT_SDK_BLANKED_ENV, "")
 
-    def _dispatch_agent_sdk(self, ep, api_kwargs: dict[str, Any]) -> Any:
+    async def _call_endpoint(self, ep, api_kwargs: dict[str, Any]) -> Any:
+        """Run one inference call: agent_sdk on this event loop, the rest on a thread.
+
+        The agent_sdk path must not get a private event loop per call
+        (``asyncio.run`` on a worker thread). When the CLI child outlives its
+        loop it is never reaped, and the SDK's module-global
+        ``_ACTIVE_CHILDREN`` set keeps the Process, its transport and the whole
+        closed loop alive: ~300 KB per call in a Linux repro, and the suspected
+        cause of the Dec 2026 imi-app memory growth.
+        """
+        if getattr(ep, "is_agent_sdk", False):
+            return await self._dispatch_agent_sdk(ep, api_kwargs)
+        return await asyncio.to_thread(self._dispatch, ep, api_kwargs)
+
+    async def _dispatch_agent_sdk(self, ep, api_kwargs: dict[str, Any]) -> Any:
         """Single-shot plain generation through the Claude Agent SDK.
 
         The SDK spawns the Claude Code CLI, which authenticates with Claude
         Code's own credentials (~/.claude/.credentials.json) — this is the only
         path that rides subscription auth. Tool-free by contract
         (allow_tools=False on the endpoint); messages+system are flattened to a
-        single prompt. Runs on a worker thread (asyncio.to_thread), so we own a
-        private event loop here.
+        single prompt. Runs on the caller's event loop: see _call_endpoint.
         """
+        from contextlib import aclosing
+
         from claude_agent_sdk import (
             AssistantMessage,
             ClaudeAgentOptions,
@@ -430,31 +464,37 @@ class ClaudeClient:
             env=self._dispatch_agent_sdk_env(),
         )
 
-        async def _run() -> tuple[str, dict]:
-            text_parts: list[str] = []
-            usage: dict = {}
-            async for message in query(prompt=prompt, options=options):
-                if isinstance(message, AssistantMessage):
-                    for block in message.content:
-                        if isinstance(block, TextBlock):
-                            text_parts.append(block.text)
-                elif isinstance(message, ResultMessage):
-                    usage = getattr(message, "usage", None) or {}
-                    if getattr(message, "is_error", False):
-                        # Usage-window exhaustion / CLI-side failures surface
-                        # here; retryable so the caller backs off (and the seed
-                        # driver stops cleanly when retries run out).
-                        raise InferenceRetryableError(
-                            f"agent_sdk result error: {getattr(message, 'result', '')!r}"
-                        )
-                    if not text_parts and getattr(message, "result", None):
-                        text_parts.append(message.result)
-            return "".join(text_parts), usage
-
+        text_parts: list[str] = []
+        usage: dict = {}
         try:
-            text, usage = asyncio.run(_run())
+            # aclosing: a raise in the loop body must still close the SDK's
+            # generators here, so the CLI child is terminated and reaped now.
+            async with aclosing(query(prompt=prompt, options=options)) as stream:
+                async for message in stream:
+                    if isinstance(message, AssistantMessage):
+                        for block in message.content:
+                            if isinstance(block, TextBlock):
+                                text_parts.append(block.text)
+                    elif isinstance(message, ResultMessage):
+                        usage = getattr(message, "usage", None) or {}
+                        if getattr(message, "is_error", False):
+                            detail = f"agent_sdk result error: {getattr(message, 'result', '')!r}"
+                            if _is_agent_sdk_auth_failure(getattr(message, "result", "")):
+                                # Retrying cannot fix expired credentials, and
+                                # each retry spawns another CLI. Fail closed.
+                                raise InferenceAuthError(
+                                    f"{detail}; re-authenticate the Claude Code CLI "
+                                    "(claude /login) on the host running imi"
+                                )
+                            # Usage-window exhaustion / CLI-side failures surface
+                            # here; retryable so the caller backs off (and the seed
+                            # driver stops cleanly when retries run out).
+                            raise InferenceRetryableError(detail)
+                        if not text_parts and getattr(message, "result", None):
+                            text_parts.append(message.result)
         except (ProcessError, CLIConnectionError) as e:
             raise InferenceRetryableError(f"{type(e).__name__}: {e}") from e
+        text = "".join(text_parts)
 
         return AnthropicLikeResponse(
             content=[ContentBlock(text=text)],
@@ -662,9 +702,7 @@ class ClaudeClient:
                             span.set_attribute("request_id", request_id)
                             span.set_attribute("operation", operation)
 
-                            response = await asyncio.to_thread(
-                                self._dispatch, endpoint, api_kwargs
-                            )
+                            response = await self._call_endpoint(endpoint, api_kwargs)
                             # Add token usage attributes
                             span.set_attribute("llm.input_tokens", response.usage.input_tokens)
                             span.set_attribute("llm.output_tokens", response.usage.output_tokens)
@@ -672,9 +710,7 @@ class ClaudeClient:
                             # Mark success
                             span.set_status(Status(StatusCode.OK))
                     else:
-                        response = await asyncio.to_thread(
-                            self._dispatch, endpoint, api_kwargs
-                        )
+                        response = await self._call_endpoint(endpoint, api_kwargs)
 
                     end_time = time.time()
 
